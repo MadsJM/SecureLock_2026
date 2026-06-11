@@ -1,76 +1,142 @@
-"""
-SecureLock - ESP32 firmware
-MicroPython
-
-Tilslutning:
-  RC522 til ESP32 via SPI:
-    SDA/CS -> GPIO 5
-    SCK    -> GPIO 18
-    MOSI   -> GPIO 23
-    MISO   -> GPIO 19
-    RST    -> GPIO 4
-    VCC    -> 3.3V
-    GND    -> GND
-
-  SONGLE SRD-05VDC relæmodul:
-    IN  -> GPIO 26
-    +   -> 5V (ESP32 VIN)
-    -   -> GND
-
-  NeoPixel ring (12 pixels):
-    DI  -> GPIO 25 (via 470Ω modstand)
-    5V  -> 5V (ESP32 VIN)
-    GND -> GND
-
-  Buzzer (passiv):
-    S   -> GPIO 27
-    +   -> 3.3V
-    -   -> GND
-
-  MPU-6050 via I2C:
-    SDA -> GPIO 21
-    SCL -> GPIO 22
-    VCC -> 3.3V
-    GND -> GND
-    AD0 -> GND (adresse 0x68)
-"""
-
 import network
 import urequests
 import ujson
 import time
-from machine import Pin, PWM, I2C, SPI
+from machine import Pin, PWM, I2C
 import neopixel
 from mpu6050 import MPU6050
 
 # ---------- Konfiguration ----------
-WIFI_SSID      = ""       # <-- WiFi navn
-WIFI_PASSWORD  = "DitPassword"      # <-- kodeord
-SERVER_URL     = "http://192.168.1.100:5000"  # <-- laptops IP
+WIFI_SSID      = "Mads Janum Magnusson's Iphone"       # <-- udfyld
+WIFI_PASSWORD  = "Z2OE-HV6D-MEsB-GHjH"       # <-- udfyld
+SERVER_URL = "http://172.20.10.2:5000"  # <-- din laptops IP
 
+USER_ID        = "mads"
 RELAY_PIN      = 26
 NEOPIXEL_PIN   = 25
-NEOPIXEL_COUNT = 12      # NeoPixel ring har 12 pixels
+NEOPIXEL_COUNT = 12
 BUZZER_PIN     = 27
-UNLOCK_SECONDS = 3       # Hvor længe relæet aktiveres
+UNLOCK_SECONDS = 3
+
+# AID skal matche res/xml/apduservice.xml i Android-appen
+SECURELOCK_AID = bytes([0xF0, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06])
+
+# APDU-kommandokoder (aftalt med SecureLockHCEService.java)
+CMD_GET_USER_ID   = 0x01
+CMD_SET_NONCE     = 0x02
+CMD_GET_SIGNATURE = 0x03
 
 # ---------- Hardware setup ----------
-relay   = Pin(RELAY_PIN, Pin.OUT, value=0)
-led     = neopixel.NeoPixel(Pin(NEOPIXEL_PIN), NEOPIXEL_COUNT)
-buzzer  = PWM(Pin(BUZZER_PIN), freq=1000, duty=0)
-i2c     = I2C(0, sda=Pin(21), scl=Pin(22), freq=400000)
-mpu     = MPU6050(i2c)
+relay  = Pin(RELAY_PIN, Pin.OUT, value=0)
+led    = neopixel.NeoPixel(Pin(NEOPIXEL_PIN), NEOPIXEL_COUNT)
+buzzer = PWM(Pin(BUZZER_PIN), freq=1000, duty=0)
+i2c    = I2C(0, sda=Pin(21), scl=Pin(22), freq=100000)
+mpu    = MPU6050(i2c)
 
-# RC522 via SPI
-spi = SPI(1, baudrate=1000000, polarity=0, phase=0,
-          sck=Pin(18), mosi=Pin(23), miso=Pin(19))
-cs  = Pin(5, Pin.OUT)
-rst = Pin(4, Pin.OUT)
+
+# =====================================================================
+# PN532 I2C-driver 
+# =====================================================================
+
+class PN532:
+   
+    ADDR = 0x24
+    ACK  = b"\x00\x00\xFF\x00\xFF\x00"
+
+    def __init__(self, i2c):
+        self.i2c = i2c
+
+    # ---- lavniveau ----
+
+    def _write_frame(self, payload):
+        length = len(payload)
+        frame = bytearray([0x00, 0x00, 0xFF, length, (0x100 - length) & 0xFF])
+        frame += payload
+        frame.append((0x100 - (sum(payload) & 0xFF)) & 0xFF)  # DCS
+        frame.append(0x00)
+        self.i2c.writeto(self.ADDR, frame)
+
+    def _ready(self):
+        try:
+            return self.i2c.readfrom(self.ADDR, 1)[0] == 0x01
+        except OSError:
+            return False
+
+    def _wait_ready(self, timeout_ms=1000):
+        t0 = time.ticks_ms()
+        while time.ticks_diff(time.ticks_ms(), t0) < timeout_ms:
+            if self._ready():
+                return True
+            time.sleep_ms(10)
+        return False
+
+    def _read_data(self, n):
+        return self.i2c.readfrom(self.ADDR, n + 1)[1:]
+
+    def _read_ack(self):
+        return self._read_data(6) == self.ACK
+
+    def call(self, command, params=b"", response_len=64, timeout_ms=1000):
+        """
+        Send kommando, vent på ACK, vent på svar, returner svardata
+        eller None ved fejl/timeout.
+        """
+        payload = bytes([0xD4, command]) + bytes(params)
+        self._write_frame(payload)
+        if not self._wait_ready(timeout_ms):
+            return None
+        if not self._read_ack():
+            return None
+        if not self._wait_ready(timeout_ms):
+            return None
+        raw = self._read_data(response_len)
+        # Find framestart 00 00 FF
+        for i in range(len(raw) - 2):
+            if raw[i] == 0x00 and raw[i+1] == 0x00 and raw[i+2] == 0xFF:
+                length = raw[i+3]
+                start = i + 5  # spring LEN, LCS og TFI(D5) over
+                if raw[start] != command + 1:
+                    return None
+                return raw[start + 1 : start + length - 1]
+        return None
+
+    # ---- højniveau ----
+
+    def firmware_version(self):
+        """Returner (IC, Ver, Rev, Support) eller None."""
+        r = self.call(0x02, response_len=16)
+        return tuple(r[:4]) if r else None
+
+    def sam_configure(self):
+        """Normal mode - kræves før InListPassiveTarget."""
+        return self.call(0x14, b"\x01\x00\x01", response_len=8) is not None
+
+    def detect_target(self, timeout_ms=500):
+        """
+        InListPassiveTarget: led efter ISO14443A-target (telefon i HCE-mode).
+        Returner True hvis et target er valgt (Tg=1).
+        """
+        r = self.call(0x4A, b"\x01\x00", response_len=32, timeout_ms=timeout_ms)
+        return r is not None and len(r) > 0 and r[0] == 1
+
+    def apdu(self, apdu_bytes, timeout_ms=2000):
+        """
+        InDataExchange: send APDU til target 1, returner svardata
+        inkl. statusord (SW1 SW2) eller None.
+        """
+        r = self.call(0x40, b"\x01" + bytes(apdu_bytes),
+                      response_len=255, timeout_ms=timeout_ms)
+        if r is None or len(r) < 1 or r[0] != 0x00:  # r[0] = PN532 statuskode
+            return None
+        return r[1:]
+
+
+nfc = PN532(i2c)
+
 
 # ---------- Hjælpefunktioner ----------
 
 def set_led(r, g, b):
-    """ Sæt alle 12 pixels til samme farve. """
     for i in range(NEOPIXEL_COUNT):
         led[i] = (r, g, b)
     led.write()
@@ -82,17 +148,15 @@ def beep(freq=1000, ms=200):
     buzzer.duty(0)
 
 def unlock():
-    """ Aktiver relæ og vis grøn LED i UNLOCK_SECONDS sekunder. """
     relay.value(1)
-    set_led(0, 255, 0)   # Grøn = adgang givet
+    set_led(0, 255, 0)
     beep(1500, 100)
     time.sleep(UNLOCK_SECONDS)
     relay.value(0)
     set_led(0, 0, 0)
 
 def deny():
-    """ Afvis adgang med rød LED og lavt bip. """
-    set_led(255, 0, 0)   # Rød = afvist
+    set_led(255, 0, 0)
     beep(400, 500)
     time.sleep(1)
     set_led(0, 0, 0)
@@ -101,54 +165,12 @@ def connect_wifi():
     wlan = network.WLAN(network.STA_IF)
     wlan.active(True)
     wlan.connect(WIFI_SSID, WIFI_PASSWORD)
-    print("Forbinder til WiFi", end="")
+    print("Connecting to WiFi", end="")
     while not wlan.isconnected():
         print(".", end="")
         time.sleep(0.5)
-    print("\nForbundet:", wlan.ifconfig()[0])
+    print("\nConnected:", wlan.ifconfig()[0])
 
-# ---------- RC522 SPI hjælpefunktioner ----------
-
-def rc522_write_reg(reg, val):
-    cs.value(0)
-    spi.write(bytes([(reg << 1) & 0x7E, val]))
-    cs.value(1)
-
-def rc522_read_reg(reg):
-    cs.value(0)
-    spi.write(bytes([((reg << 1) & 0x7E) | 0x80]))
-    result = spi.read(1)
-    cs.value(1)
-    return result[0]
-
-def rc522_init():
-    rst.value(0)
-    time.sleep_ms(50)
-    rst.value(1)
-    time.sleep_ms(50)
-    rc522_write_reg(0x01, 0x0F)   # SoftReset
-    time.sleep_ms(50)
-    rc522_write_reg(0x2A, 0x8D)   # Timer prescaler
-    rc522_write_reg(0x2B, 0xE8)
-    rc522_write_reg(0x2D, 30)
-    rc522_write_reg(0x2C, 0)
-    rc522_write_reg(0x15, 0x40)
-    rc522_write_reg(0x11, 0x3D)
-    rc522_write_reg(0x14, 0x01)   # Antenna on
-
-def rc522_detect_card():
-    """
-    Returnér True hvis et NFC-kort/telefon er inden for rækkevidde.
-    """
-    rc522_write_reg(0x0D, 0x26)   # REQA kommando
-    rc522_write_reg(0x01, 0x0C)   # Transceive
-    rc522_write_reg(0x0D, 0x87)
-    time.sleep_ms(10)
-    irq = rc522_read_reg(0x04)
-    err = rc522_read_reg(0x06)
-    if irq & 0x20 and not (err & 0x1B):
-        return True
-    return False
 
 # ---------- Tamper-detektion ----------
 
@@ -156,91 +178,149 @@ def get_orientation():
     return mpu.accel.xyz
 
 def check_tamper(baseline, threshold=1.5):
-    current = get_orientation()
-    diff = (abs(current[0] - baseline[0]) +
-            abs(current[1] - baseline[1]) +
-            abs(current[2] - baseline[2]))
-    return diff > threshold
+    c = get_orientation()
+    return (abs(c[0]-baseline[0]) + abs(c[1]-baseline[1])
+            + abs(c[2]-baseline[2])) > threshold
 
-# ---------- Server kommunikation ----------
+
+# ---------- NFC / APDU-flow mod telefonen ----------
+
+def select_aid():
+    """SELECT AID: 00 A4 04 00 Lc AID 00 - starter HCE-servicen på telefonen."""
+    apdu = bytes([0x00, 0xA4, 0x04, 0x00, len(SECURELOCK_AID)]) + SECURELOCK_AID + b"\x00"
+    resp = nfc.apdu(apdu)
+    return resp is not None and resp[-2:] == b"\x90\x00"
+
+def get_user_id_from_phone():
+    resp = nfc.apdu(bytes([0x00, CMD_GET_USER_ID, 0x00, 0x00]))
+    if resp and resp[-2:] == b"\x90\x00" and len(resp) > 2:
+        return resp[:-2].decode("utf-8")
+    return None
+
+def send_nonce_to_phone(nonce):
+    data = nonce.encode("utf-8")
+    apdu = bytes([0x00, CMD_SET_NONCE, 0x00, 0x00, len(data)]) + data
+    resp = nfc.apdu(apdu)
+    return resp is not None and resp[-2:] == b"\x90\x00"
+
+def read_signature_from_phone(timeout_s=15):
+    """
+    Poll telefonen for signaturen. Brugeren skal nå at gennemføre
+    biometri, så der ventes op til timeout_s sekunder.
+    Telefonen svarer 0x6400 = "ikke klar endnu".
+    """
+    t0 = time.time()
+    while time.time() - t0 < timeout_s:
+        resp = nfc.apdu(bytes([0x00, CMD_GET_SIGNATURE, 0x00, 0x00]))
+        if resp is None:
+            return None          # forbindelse tabt (telefon fjernet)
+        if resp[-2:] == b"\x90\x00" and len(resp) > 2:
+            return resp[:-2].decode("utf-8")
+        time.sleep_ms(300)       # 0x6400: biometri afventer - prøv igen
+    return None
+
+
+# ---------- Server-kommunikation ----------
 
 def get_nonce(user_id):
-    """ Hent engangskode fra serveren. """
     try:
-        response = urequests.get(f"{SERVER_URL}/nonce?user_id={user_id}")
-        data = response.json()
-        response.close()
+        r = urequests.get("{}/nonce?user_id={}".format(SERVER_URL, user_id))
+        data = r.json()
+        r.close()
         return data.get("nonce")
     except Exception as e:
-        print("Serverfejl ved nonce:", e)
+        print("ServerError at Nonce:", e)
         return None
 
 def verify_signature(nonce, signature):
-    """ Send signatur til serveren og få svar. """
     try:
         body = ujson.dumps({"nonce": nonce, "signature": signature})
-        response = urequests.post(
-            f"{SERVER_URL}/verify",
-            data=body,
-            headers={"Content-Type": "application/json"}
-        )
-        data = response.json()
-        response.close()
+        r = urequests.post(SERVER_URL + "/verify", data=body,
+                           headers={"Content-Type": "application/json"})
+        data = r.json()
+        r.close()
         return data.get("access", False)
     except Exception as e:
-        print("Serverfejl ved verify:", e)
-        return False   # Default deny
+        print("ServerError at Verify:", e)
+        return False   # default deny
 
-# ---------- Hovedprogrammet ----------
+
+# ---------- Hovedprogram ----------
 
 def main():
     connect_wifi()
-    rc522_init()
-    print("RC522 initialiseret")
+
+    fw = nfc.firmware_version()
+    if fw is None:
+        print("FEJL: PN532 Not Responding - Check Toggle Switch (SW1 ON, SW2 OFF) og I2C-wires")
+        set_led(255, 80, 0)   # orange = hardwarefejl
+        return
+    print("PN532 firmware: IC=0x{:02X} ver {}.{}".format(fw[0], fw[1], fw[2]))
+    nfc.sam_configure()
 
     baseline = get_orientation()
-    print("Baseline orientering:", baseline)
-
-    print("SecureLock klar.")
-    set_led(0, 0, 50)   # Svagt blåt = klar og venter
+    print("Tamper-baseline:", baseline)
+    print("SecureLock Ready.")
+    set_led(0, 0, 30)   # svagt blåt = klar
 
     while True:
-        # Tjek for manipulation
+        # 1) Tamper-tjek
         if check_tamper(baseline):
-            print("TAMPER DETEKTERET!")
+            print("TAMPER DETECTED!")
             set_led(255, 0, 0)
             beep(200, 1000)
             time.sleep(2)
             baseline = get_orientation()
-            set_led(0, 0, 50)
+            set_led(0, 0, 30)
             continue
 
-        # Vent på kort/telefon
-        if not rc522_detect_card():
-            time.sleep_ms(200)
+        # 2) Vent på telefon
+        if not nfc.detect_target(timeout_ms=300):
             continue
 
-        print("Enhed registreret")
-        set_led(0, 0, 255)   # Blåt = behandler
+        print("Telephone Registrered")
+        set_led(0, 0, 255)   # blaat = behandler
 
-        # Hent engangskode fra server (bruger fast user_id for nu)
-        user_id = "mads"
+        # 3) SELECT AID -> start HCE-servicen paa telefonen
+        if not select_aid():
+            print("SELECT AID Failed")
+            deny(); set_led(0, 0, 30); continue
+
+        # 4) Hent bruger-id fra telefonen
+        user_id = get_user_id_from_phone()
+        if not user_id:
+            print("Could Not Read user_id")
+            deny(); set_led(0, 0, 30); continue
+        print("User:", user_id)
+
+        # 5) Hent nonce fra serveren
         nonce = get_nonce(user_id)
         if not nonce:
-            print("Ingen nonce fra server - afviser (default deny)")
+            print("No Nonce From Server (default deny)")
+            deny(); set_led(0, 0, 30); continue
+
+        # 6) Send nonce til telefonen
+        if not send_nonce_to_phone(nonce):
+            print("Could Not Send Nonce To Phone")
+            deny(); set_led(0, 0, 30); continue
+
+        # 7) Vent på signatur (brugeren gennemfoerer biometri)
+        print("Waiting for biometric and signature...")
+        signature = read_signature_from_phone()
+        if not signature:
+            print("No signature received")
+            deny(); set_led(0, 0, 30); continue
+
+        # 8) Verificer med serveren
+        if verify_signature(nonce, signature):
+            print("Access Granted!")
+            unlock()
+        else:
+            print("Access Denied")
             deny()
-            set_led(0, 0, 50)
-            continue
 
-        print(f"Nonce modtaget: {nonce}")
-
-        # TODO: Send nonce til telefon via NFC og modtag signatur
-        # Dette kræver PN532 - RC522 understøtter ikke tovejskommunikation
-        # Midlertidig test: simuler godkendt adgang
-        print("NFC tovejskommunikation kræver PN532 - simulerer adgang til test")
-        unlock()
-
-        set_led(0, 0, 50)
+        set_led(0, 0, 30)
         time.sleep(1)
+
 
 main()
